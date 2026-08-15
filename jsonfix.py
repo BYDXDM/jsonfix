@@ -65,6 +65,91 @@ def repair_text(text, engine=None):
         except Exception as e:
             return text, False, "标准解析失败: %s" % e
 
+def _scan_dir(args):
+    """递归扫描目录下的 .json 文件, 修复损坏的。返回退出码。"""
+    import fnmatch
+    root = args.path
+    match_pat = args.match
+    engine = ("json_repair" if _has_json_repair() else "native") \
+        if args.engine == "auto" else args.engine
+
+    # 收集候选 json 文件
+    candidates = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        # 跳过重型/无关目录
+        dirnames[:] = [d for d in dirnames
+                       if d not in ("node_modules", ".git", "build", "dist",
+                                    "__pycache__", ".venv", "venv", "target",
+                                    ".next", "dist-newstyle")]
+        # 只在 depth 足够时跳过 node_modules(已在上面处理)
+        for fn in filenames:
+            if not fnmatch.fnmatch(fn, match_pat):
+                continue
+            if fn.endswith(".bak") or fn.endswith(".fixed.json") or fn.endswith(".orig"):
+                continue
+            candidates.append(os.path.join(dirpath, fn))
+
+    total = len(candidates)
+    valid = broken = fixed = failed = 0
+    print("=" * 60)
+    print("jsonfix 扫描模式: %s" % os.path.abspath(root))
+    print("匹配 %s, 共 %d 个文件" % (match_pat, total))
+    print("=" * 60)
+
+    for f in candidates:
+        # 读文件
+        raw = None
+        for enc in ("utf-8", "utf-8-sig", "gbk", "latin-1"):
+            try:
+                with open(f, "r", encoding=enc) as fh:
+                    raw = fh.read()
+                break
+            except Exception:
+                continue
+        if raw is None:
+            print("  ⚠ 跳过(编码不识别): %s" % f)
+            continue
+        # 用标准解析判断是否损坏
+        is_broken = True
+        try:
+            _jsonmod.loads(raw)
+            is_broken = False
+        except Exception:
+            is_broken = True
+        if not is_broken:
+            valid += 1
+            continue
+
+        broken += 1
+        # 修复
+        out, ok, err = repair_text(raw, engine)
+        if ok:
+            # 备份原文件
+            if not args.skip_backup:
+                bak = f + ".bak"
+                try:
+                    if not os.path.exists(bak):
+                        with open(bak, "w", encoding="utf-8") as fh:
+                            fh.write(raw)
+                except Exception:
+                    pass
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(out)
+            fixed += 1
+            print("  ✓ 修复: %s" % f)
+        else:
+            failed += 1
+            print("  ✗ 无法修复: %s (%s)" % (f, err))
+
+    print("-" * 60)
+    print("完成: 共 %d 文件 | 有效 %d | 损坏 %d | 已修复 %d | 失败 %d"
+          % (total, valid, broken - fixed, fixed, failed))
+    if fixed > 0:
+        print("未做预判的 .json 也已被扫描; 若 DeepSeek Harness 还报错, "
+              "请重启应用后查看 %s 下修复记录的 .bak 备份。" % os.path.abspath(root))
+    return 0 if failed == 0 else 1
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="jsonfix",
@@ -79,7 +164,17 @@ def main():
     ap.add_argument("--minify", action="store_true", help="输出压缩为一行")
     ap.add_argument("--engine", choices=["auto", "json_repair", "native"],
                     default="auto", help="修复引擎(默认 json_repair 优先)")
+    ap.add_argument("--scan", action="store_true",
+                    help="扫描模式: path 为目录时递归查找并修复损坏的 .json 文件")
+    ap.add_argument("--match", default="*.json",
+                    help="扫描时的文件名匹配(默认 *.json; 也可写 package.json 等)")
+    ap.add_argument("--skip-backup", action="store_true",
+                    help="修复前不生成 .orig 备份(默认会备份原文件为 .json.bak)")
     args = ap.parse_args()
+
+    # 目录 + 扫描模式: 自动递归修复
+    if args.path and os.path.isdir(args.path) and (args.scan or not args.output):
+        raise SystemExit(_scan_dir(args))
 
     if args.engine == "auto":
         engine = "json_repair" if _has_json_repair() else "native"
@@ -102,22 +197,50 @@ def main():
             sys.exit(1)
 
     if not args.path:
-        # 无参数: 从 stdin 读取
-        text = sys.stdin.read()
-        out, ok, err = repair_text(text, engine)
-        if args.pretty or args.minify:
+        # 无参数(双击/拖放)+ 无管道输入: 显示引导说明, 并尝试扫描常见目录
+        if sys.stdin is not None and not sys.stdin.isatty():
             try:
-                obj = _jsonmod.loads(out)
-                kw = {"ensure_ascii": False}
-                if args.minify:
-                    kw["separators"] = (",", ":")
-                else:
-                    kw["indent"] = 2
-                out = _jsonmod.dumps(obj, **kw)
+                text = sys.stdin.read()
             except Exception:
-                pass
-        sys.stdout.write(out + "\n")
-        sys.exit(0 if ok else 1)
+                text = ""
+            if text and text.strip():
+                out, ok, err = repair_text(text, "json_repair" if _has_json_repair() else "native")
+                if args.pretty or args.minify:
+                    try:
+                        obj = _jsonmod.loads(out)
+                        kw = {"ensure_ascii": False}
+                        if args.minify:
+                            kw["separators"] = (",", ":")
+                        else:
+                            kw["indent"] = 2
+                        out = _jsonmod.dumps(obj, **kw)
+                    except Exception:
+                        pass
+                sys.stdout.write(out + "\n")
+                sys.exit(0 if ok else 1)
+
+        print("jsonfix - 通用 JSON 修复工具")
+        print("用法:")
+        print("  1) 把要修的 .json 文件直接拖到本程序图标上 -> 修复单个文件")
+        print("  2) 把整个文件夹拖到本程序图标上     -> 自动递归扫描修复该目录下所有损坏的 .json")
+        print("  3) 命令行: jsonfix.exe <文件或目录> [--scan] [--match=package.json]")
+        print("  4) jsonfix.exe <目录>               -> 等同于递归扫描修复")
+        print()
+        print("修复前会自动把原文件备份为 .json.bak, 确认没问题后可删除。")
+        # 尝试扫描常见的 DeepSeek Harness home 目录
+        home_scan = os.path.expanduser("~/.dsh")
+        if os.path.isdir(home_scan):
+            print()
+            print("检测到 DeepSeek Harness 目录: %s, 自动扫描..." % home_scan)
+            args.path = home_scan
+            args.scan = True
+            args.match = "*"
+            raise SystemExit(_scan_dir(args))
+        try:
+            input("\n按回车退出...")
+        except Exception:
+            pass
+        sys.exit(0)
 
     path = args.path
     if not os.path.isfile(path):
